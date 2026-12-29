@@ -160,24 +160,39 @@ function rasterizeResult(result, W) {
       drawLineAA(buf, W, (m.x0 + qz) * scale, (m.y0 + qz) * scale, (m.x1 + qz) * scale, (m.y1 + qz) * scale, m.r * scale, ink);
     }
   }
-  // Extensions
+  // Extensions (supports both multi-point vine paths and quadratic Bezier)
   for (const ext of result.extensions) {
-    const steps = 10;
-    let px = ext.x0, py = ext.y0;
-    for (let i = 1; i <= steps; i++) {
-      const t = i / steps, mt = 1 - t;
-      const nx = mt * mt * ext.x0 + 2 * mt * t * ext.cx + t * t * ext.x1;
-      const ny = mt * mt * ext.y0 + 2 * mt * t * ext.cy + t * t * ext.y1;
-      drawLineAA(buf, W, (px + qz) * scale, (py + qz) * scale, (nx + qz) * scale, (ny + qz) * scale, ext.width * 0.5 * scale, ink);
-      px = nx; py = ny;
+    const extCol = parseHex(ext.color || result.opts.inkColor);
+    if (ext.points && ext.points.length >= 2) {
+      for (let i = 0; i < ext.points.length - 1; i++) {
+        const a = ext.points[i];
+        const b = ext.points[i + 1];
+        drawLineAA(buf, W, (a.x + qz) * scale, (a.y + qz) * scale, (b.x + qz) * scale, (b.y + qz) * scale, ext.width * 0.5 * scale, extCol);
+      }
+    } else {
+      const steps = 10;
+      let px = ext.x0, py = ext.y0;
+      for (let i = 1; i <= steps; i++) {
+        const t = i / steps, mt = 1 - t;
+        const nx = mt * mt * ext.x0 + 2 * mt * t * ext.cx + t * t * ext.x1;
+        const ny = mt * mt * ext.y0 + 2 * mt * t * ext.cy + t * t * ext.y1;
+        drawLineAA(buf, W, (px + qz) * scale, (py + qz) * scale, (nx + qz) * scale, (ny + qz) * scale, ext.width * 0.5 * scale, extCol);
+        px = nx; py = ny;
+      }
     }
-    drawCircleAA(buf, W, (ext.x1 + qz) * scale, (ext.y1 + qz) * scale, ext.capRadius * scale, ink);
+    if (ext.capRadius && ext.capRadius > 0.01) {
+      drawCircleAA(buf, W, (ext.x1 + qz) * scale, (ext.y1 + qz) * scale, ext.capRadius * scale, extCol);
+    }
   }
-  // Rendered user strokes
+  // Rendered user strokes (supports variable per-point pressure width)
   for (const s of result.renderedStrokes) {
     const c = parseHex(s.color || result.opts.inkColor);
     for (let i = 0; i < s.points.length - 1; i++) {
-      drawLineAA(buf, W, (s.points[i].x + qz) * scale, (s.points[i].y + qz) * scale, (s.points[i + 1].x + qz) * scale, (s.points[i + 1].y + qz) * scale, s.width * 0.5 * scale, c);
+      const a = s.points[i];
+      const b = s.points[i + 1];
+      const wa = typeof a.w === 'number' ? a.w : s.width;
+      const wb = typeof b.w === 'number' ? b.w : s.width;
+      drawLineAA(buf, W, (a.x + qz) * scale, (a.y + qz) * scale, (b.x + qz) * scale, (b.y + qz) * scale, ((wa + wb) * 0.25) * scale, c);
     }
   }
   // Hard cutouts

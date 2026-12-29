@@ -33,8 +33,8 @@
     useQArt: true,
     maxWarp: 0.42, // max displacement in module units
     pullRadius: 0.65, // max distance to bend stroke toward a dark cell center
-    extendRadius: 1.55, // max distance to grow curved extension from stroke to dark cell
-    extensionStyle: 'tendril', // 'tendril' | 'arc' | 'dot'
+    extendRadius: 1.55, // max distance for non-growth modes ('tendril' | 'arc')
+    extensionStyle: 'growth', // 'growth' | 'tendril' | 'arc' | 'dot'
     whiteSafeRadius: 0.30, // clear radius around 0-cell center
     darkCoreRadius: 0.25, // minimum dark mark radius at 1-cell center
     splitGapRadius: 0.32, // clear gap radius when splitting a stroke across a 0-cell
@@ -68,20 +68,33 @@
     return { dist: Math.hypot(px - cx, py - cy), t, cx, cy };
   }
 
-  function resamplePolyline(points, step = 0.16) {
+  function resamplePolyline(points, step = 0.16, fallbackWidth = 0.54) {
     if (!points || points.length === 0) return [];
-    if (points.length === 1) return [{ x: points[0].x, y: points[0].y }];
-    const out = [{ x: points[0].x, y: points[0].y }];
+    const getW = (pt) => (typeof pt.w === 'number' && isFinite(pt.w) ? pt.w : fallbackWidth);
+    const getP = (pt) => (typeof pt.p === 'number' && isFinite(pt.p) ? pt.p : 0.5);
+    if (points.length === 1) {
+      return [{ x: points[0].x, y: points[0].y, w: getW(points[0]), p: getP(points[0]) }];
+    }
+    const out = [{ x: points[0].x, y: points[0].y, w: getW(points[0]), p: getP(points[0]) }];
     let acc = 0;
     for (let i = 1; i < points.length; i++) {
       const a = points[i - 1];
       const b = points[i];
+      const wa = getW(a);
+      const wb = getW(b);
+      const pa = getP(a);
+      const pb = getP(b);
       const segLen = Math.hypot(b.x - a.x, b.y - a.y);
       if (segLen < 1e-6) continue;
       let pos = step - acc;
       while (pos <= segLen) {
         const t = pos / segLen;
-        out.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
+        out.push({
+          x: a.x + (b.x - a.x) * t,
+          y: a.y + (b.y - a.y) * t,
+          w: wa + (wb - wa) * t,
+          p: pa + (pb - pa) * t,
+        });
         pos += step;
       }
       acc = segLen - (pos - step);
@@ -89,9 +102,13 @@
     const last = points[points.length - 1];
     const tail = out[out.length - 1];
     if (Math.hypot(last.x - tail.x, last.y - tail.y) > 1e-3) {
-      out.push({ x: last.x, y: last.y });
+      out.push({ x: last.x, y: last.y, w: getW(last), p: getP(last) });
     }
     return out;
+  }
+
+  function strokePointWidth(s, pt) {
+    return pt && typeof pt.w === 'number' && isFinite(pt.w) ? pt.w : s.width;
   }
 
   function closestPointOnStrokes(px, py, strokes) {
@@ -102,14 +119,36 @@
       if (pts.length === 1) {
         const d = Math.hypot(px - pts[0].x, py - pts[0].y);
         if (!best || d < best.dist) {
-          best = { dist: d, x: pts[0].x, y: pts[0].y, sIdx, segIdx: 0, t: 0, width: s.width };
+          best = {
+            dist: d,
+            x: pts[0].x,
+            y: pts[0].y,
+            sIdx,
+            segIdx: 0,
+            t: 0,
+            width: strokePointWidth(s, pts[0]),
+            color: s.color,
+            depth: s.depth || 0,
+          };
         }
         continue;
       }
       for (let i = 0; i < pts.length - 1; i++) {
         const res = pointToSegmentDist(px, py, pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y);
         if (!best || res.dist < best.dist) {
-          best = { dist: res.dist, x: res.cx, y: res.cy, sIdx, segIdx: i, t: res.t, width: s.width };
+          const wa = strokePointWidth(s, pts[i]);
+          const wb = strokePointWidth(s, pts[i + 1]);
+          best = {
+            dist: res.dist,
+            x: res.cx,
+            y: res.cy,
+            sIdx,
+            segIdx: i,
+            t: res.t,
+            width: wa + (wb - wa) * res.t,
+            color: s.color,
+            depth: s.depth || 0,
+          };
         }
       }
     }
@@ -121,14 +160,16 @@
     for (let sIdx = 0; sIdx < strokes.length; sIdx++) {
       const s = strokes[sIdx];
       const pts = s.points;
-      const hw = s.width * 0.5;
       if (pts.length === 1) {
-        const d = Math.hypot(px - pts[0].x, py - pts[0].y) - hw;
+        const d = Math.hypot(px - pts[0].x, py - pts[0].y) - strokePointWidth(s, pts[0]) * 0.5;
         if (d < best) best = d;
         continue;
       }
       for (let i = 0; i < pts.length - 1; i++) {
         const res = pointToSegmentDist(px, py, pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y);
+        const wa = strokePointWidth(s, pts[i]);
+        const wb = strokePointWidth(s, pts[i + 1]);
+        const hw = (wa + (wb - wa) * res.t) * 0.5;
         const d = res.dist - hw;
         if (d < best) best = d;
       }
@@ -202,6 +243,173 @@
   }
 
   /**
+   * 8-neighborhood A* pathfinder on a 0.5-module sub-grid.
+   * Finds an organic obstacle-avoiding vine path between two points that never
+   * touches WHITE (0) cell centers or protected structural zones.
+   */
+  function findVinePath(startX, startY, goalX, goalY, qr, whiteSafeRadius, vineHalfWidth, targetCell) {
+    const { size, matrix, role } = qr;
+    const step = 0.5;
+    const gw = size * 2 + 1;
+    const gh = size * 2 + 1;
+    const toG = (v) => Math.max(0, Math.min(gw - 1, Math.round(v * 2)));
+    const sx = toG(startX);
+    const sy = toG(startY);
+    const gx = toG(goalX);
+    const gy = toG(goalY);
+    if (sx === gx && sy === gy) return null;
+
+    const minWhiteClear = whiteSafeRadius + vineHalfWidth - 0.04;
+    const minProtClear = 0.52 + vineHalfWidth * 0.5;
+
+    function isNodeSafe(ix, iy) {
+      if (ix === sx && iy === sy) return true;
+      if (ix === gx && iy === gy) return true;
+      const x = ix * step;
+      const y = iy * step;
+      if (x < 0.25 || x > size - 0.25 || y < 0.25 || y > size - 0.25) return false;
+      const rMin = Math.max(0, Math.floor(y - 1.1));
+      const rMax = Math.min(size - 1, Math.ceil(y + 1.1));
+      const cMin = Math.max(0, Math.floor(x - 1.1));
+      const cMax = Math.min(size - 1, Math.ceil(x + 1.1));
+      for (let r = rMin; r <= rMax; r++) {
+        for (let c = cMin; c <= cMax; c++) {
+          if (targetCell && r === targetCell.r && c === targetCell.c) continue;
+          const isProt = isProtectedCell(role[r][c]);
+          const isWhite = matrix[r][c] === 0;
+          if (!isWhite && !isProt) continue;
+          const d = Math.hypot(x - (c + 0.5), y - (r + 0.5));
+          if (d < (isProt ? minProtClear : minWhiteClear)) return false;
+        }
+      }
+      return true;
+    }
+
+    // Simple fallback clearance check if strict clearance blocks start/goal neighborhoods
+    function isEdgeSafe(ix0, iy0, ix1, iy1, relax) {
+      const ax = ix0 * step;
+      const ay = iy0 * step;
+      const bx = ix1 * step;
+      const by = iy1 * step;
+      const mx = (ax + bx) * 0.5;
+      const my = (ay + by) * 0.5;
+      const rMin = Math.max(0, Math.floor(my - 1.2));
+      const rMax = Math.min(size - 1, Math.ceil(my + 1.2));
+      const cMin = Math.max(0, Math.floor(mx - 1.2));
+      const cMax = Math.min(size - 1, Math.ceil(mx + 1.2));
+      const wClear = Math.max(0.24, minWhiteClear - relax);
+      const pClear = Math.max(0.46, minProtClear - relax * 0.5);
+      for (let r = rMin; r <= rMax; r++) {
+        for (let c = cMin; c <= cMax; c++) {
+          if (targetCell && r === targetCell.r && c === targetCell.c) continue;
+          const isProt = isProtectedCell(role[r][c]);
+          const isWhite = matrix[r][c] === 0;
+          if (!isWhite && !isProt) continue;
+          const res = pointToSegmentDist(c + 0.5, r + 0.5, ax, ay, bx, by);
+          if (res.dist < (isProt ? pClear : wClear)) return false;
+        }
+      }
+      return true;
+    }
+
+    const dirs = [
+      [1, 0, 1], [-1, 0, 1], [0, 1, 1], [0, -1, 1],
+      [1, 1, 1.414], [1, -1, 1.414], [-1, 1, 1.414], [-1, -1, 1.414],
+    ];
+
+    for (const relax of [0, 0.06, 0.12]) {
+      const total = gw * gh;
+      const gScore = new Float32Array(total);
+      gScore.fill(1e9);
+      const cameFrom = new Int32Array(total);
+      cameFrom.fill(-1);
+      const closed = new Uint8Array(total);
+      const open = [];
+      const key = (ix, iy) => iy * gw + ix;
+      const startK = key(sx, sy);
+      const goalK = key(gx, gy);
+      gScore[startK] = 0;
+      open.push({ ix: sx, iy: sy, f: Math.hypot(gx - sx, gy - sy) });
+
+      let found = false;
+      let iters = 0;
+      while (open.length > 0 && iters++ < 2200) {
+        let bestIdx = 0;
+        for (let i = 1; i < open.length; i++) {
+          if (open[i].f < open[bestIdx].f) bestIdx = i;
+        }
+        const cur = open.splice(bestIdx, 1)[0];
+        const ck = key(cur.ix, cur.iy);
+        if (ck === goalK) {
+          found = true;
+          break;
+        }
+        if (closed[ck]) continue;
+        closed[ck] = 1;
+
+        for (let d = 0; d < dirs.length; d++) {
+          const nx = cur.ix + dirs[d][0];
+          const ny = cur.iy + dirs[d][1];
+          if (nx < 0 || nx >= gw || ny < 0 || ny >= gh) continue;
+          const nk = key(nx, ny);
+          if (closed[nk]) continue;
+          if (!isEdgeSafe(cur.ix, cur.iy, nx, ny, relax)) continue;
+          const tentative = gScore[ck] + dirs[d][2];
+          if (tentative < gScore[nk]) {
+            cameFrom[nk] = ck;
+            gScore[nk] = tentative;
+            // Subtle deterministic wobble bias gives more organic vine routing
+            const wobble = ((nx * 17 + ny * 31) % 7) * 0.015;
+            open.push({ ix: nx, iy: ny, f: tentative + Math.hypot(gx - nx, gy - ny) + wobble });
+          }
+        }
+      }
+
+      if (found) {
+        const path = [];
+        let ck = goalK;
+        while (ck !== -1) {
+          const iy = Math.floor(ck / gw);
+          const ix = ck % gw;
+          path.push({ x: ix * step, y: iy * step });
+          ck = cameFrom[ck];
+        }
+        path.reverse();
+        if (path.length >= 2) {
+          path[0] = { x: startX, y: startY };
+          path[path.length - 1] = { x: goalX, y: goalY };
+          return smoothVinePath(path);
+        }
+      }
+    }
+    return null;
+  }
+
+  function smoothVinePath(pts) {
+    if (pts.length <= 2) return pts;
+    // Chaikin corner-cutting pass for soft, rounded organic curves
+    let cur = pts.map((p) => ({ x: p.x, y: p.y }));
+    const chaikin = [{ x: cur[0].x, y: cur[0].y }];
+    for (let i = 0; i < cur.length - 1; i++) {
+      const a = cur[i];
+      const b = cur[i + 1];
+      chaikin.push({ x: a.x * 0.75 + b.x * 0.25, y: a.y * 0.75 + b.y * 0.25 });
+      chaikin.push({ x: a.x * 0.25 + b.x * 0.75, y: a.y * 0.25 + b.y * 0.75 });
+    }
+    chaikin.push({ x: cur[cur.length - 1].x, y: cur[cur.length - 1].y });
+    cur = chaikin;
+    for (let iter = 0; iter < 3; iter++) {
+      for (let i = 1; i < cur.length - 1; i++) {
+        cur[i] = {
+          x: cur[i].x * 0.5 + (cur[i - 1].x + cur[i + 1].x) * 0.25,
+          y: cur[i].y * 0.5 + (cur[i - 1].y + cur[i + 1].y) * 0.25,
+        };
+      }
+    }
+    return cur;
+  }
+
+  /**
    * Split a polyline wherever it enters any cutout circle { cx, cy, r }.
    * Also clips against protected structural zones so finder patterns stay razor sharp!
    */
@@ -219,7 +427,12 @@
       const steps = Math.max(1, Math.ceil(len / 0.06));
       for (let k = 0; k < steps; k++) {
         const t = k / steps;
-        dense.push({ x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t });
+        dense.push({
+          x: a.x + (b.x - a.x) * t,
+          y: a.y + (b.y - a.y) * t,
+          w: typeof a.w === 'number' && typeof b.w === 'number' ? a.w + (b.w - a.w) * t : a.w,
+          p: typeof a.p === 'number' && typeof b.p === 'number' ? a.p + (b.p - a.p) * t : a.p,
+        });
       }
     }
     dense.push(points[points.length - 1]);
@@ -268,7 +481,7 @@
     }
     if (current.length >= 2) subPaths.push(current);
 
-    // Simplify collinear-ish dense points slightly to keep SVG compact
+    // Simplify collinear-ish dense points slightly to keep SVG compact (preserve pressure variation)
     return subPaths.map((sp) => simplifyPath(sp, 0.015));
   }
 
@@ -280,7 +493,8 @@
       const cur = pts[i];
       const next = pts[i + 1];
       const res = pointToSegmentDist(cur.x, cur.y, prev.x, prev.y, next.x, next.y);
-      if (res.dist > tol || distSq(cur.x, cur.y, prev.x, prev.y) > 0.25) {
+      const dw = typeof cur.w === 'number' && typeof prev.w === 'number' ? Math.abs(cur.w - prev.w) : 0;
+      if (res.dist > tol || dw > 0.03 || distSq(cur.x, cur.y, prev.x, prev.y) > 0.25) {
         out.push(cur);
       }
     }
@@ -297,14 +511,22 @@
     if (!spec) throw new Error('Unsupported version: ' + opts.version);
     const size = spec.size;
 
-    // Normalize & filter strokes
+    // Normalize & filter strokes (preserve optional per-point width w and pressure p)
     const inputStrokes = (rawStrokes || [])
       .filter((s) => s && s.points && s.points.length >= 1)
-      .map((s) => ({
-        points: s.points.map((p) => ({ x: p.x, y: p.y })),
-        width: s.width || opts.defaultStrokeWidth,
-        color: s.color || opts.inkColor,
-      }));
+      .map((s) => {
+        const sw = s.width || opts.defaultStrokeWidth;
+        return {
+          points: s.points.map((p) => {
+            const pt = { x: p.x, y: p.y };
+            if (typeof p.w === 'number' && isFinite(p.w)) pt.w = p.w;
+            if (typeof p.p === 'number' && isFinite(p.p)) pt.p = p.p;
+            return pt;
+          }),
+          width: sw,
+          color: s.color || opts.inkColor,
+        };
+      });
 
     // Step 1: Build targetGrid & weightGrid from user strokes
     const targetGrid = Array.from({ length: size }, () => new Uint8Array(size));
@@ -398,9 +620,11 @@
     const warpedStrokes = inputStrokes.map((s) => ({
       width: s.width,
       color: s.color,
-      points: resamplePolyline(s.points, 0.16).map((p) => ({
+      points: resamplePolyline(s.points, 0.16, s.width).map((p) => ({
         x: p.x,
         y: p.y,
+        w: p.w,
+        p: p.p,
         origX: p.x,
         origY: p.y,
         displaced: false,
@@ -699,73 +923,295 @@
       }
     }
 
-    // Step 6: Smart Extension / Curved Tendrils from renderedStrokes -> nearby DARK (1) cells
+    // Step 6: Smart Extension / Plant-Growth Branching from renderedStrokes -> DARK (1) cells
     const extensions = [];
     const fallbackDark = [];
+    const isGrowthMode = opts.extensionStyle === 'growth';
     const extendRadius = opts.extensionStyle === 'dot' ? 0 : Math.max(0, opts.extendRadius);
 
-    // Sort closest first so extensions chain gracefully outward!
-    uncoveredDark.sort((a, b) => a.dToStroke - b.dToStroke);
+    if (isGrowthMode) {
+      // Seed branch pool with rendered user strokes (preserving each stroke's color!)
+      const branchPool = renderedStrokes.map((s) => ({
+        points: s.points,
+        width: s.width,
+        color: s.color || opts.inkColor,
+        depth: 0,
+      }));
 
-    for (const cell of uncoveredDark) {
-      const { r, c, cx, cy } = cell;
-      if (renderedStrokes.length === 0 || extendRadius <= 0.1) {
-        fallbackDark.push(cell);
-        continue;
+      // If canvas is empty, seed subtly from finder-pattern inner corners so no isolated dots appear
+      if (branchPool.length === 0) {
+        branchPool.push(
+          { points: [{ x: 6.5, y: 6.5, w: 0.30 }], width: 0.30, color: opts.inkColor, depth: 0 },
+          { points: [{ x: size - 6.5, y: 6.5, w: 0.30 }], width: 0.30, color: opts.inkColor, depth: 0 },
+          { points: [{ x: 6.5, y: size - 6.5, w: 0.30 }], width: 0.30, color: opts.inkColor, depth: 0 }
+        );
       }
 
-      const cp = closestPointOnStrokes(cx, cy, renderedStrokes);
-      if (!cp || cp.dist > extendRadius) {
-        fallbackDark.push(cell);
-        continue;
+      // Helper: try direct curved Bezier vine from anchor to target cell
+      function tryDirectVine(anchor, cell, extWidth, relax) {
+        const { r, c, cx, cy } = cell;
+        const mx = (anchor.x + cx) * 0.5;
+        const my = (anchor.y + cy) * 0.5;
+        const vx = cx - anchor.x;
+        const vy = cy - anchor.y;
+        const len = Math.hypot(vx, vy) || 1;
+        const nx = -vy / len;
+        const ny = vx / len;
+        // Deterministic alternating bend direction for natural plant-like feel
+        const sign = (r * 7 + c * 13) % 2 === 0 ? 1 : -1;
+        const offsets = [0.22 * sign, -0.22 * sign, 0.45 * sign, -0.45 * sign, 0.08 * sign, 0, 0.72 * sign, -0.72 * sign];
+        const safeR = Math.max(0.24, opts.whiteSafeRadius - relax);
+        for (const off of offsets) {
+          const ctrlX = mx + nx * off * Math.min(1.4, len * 0.8);
+          const ctrlY = my + ny * off * Math.min(1.4, len * 0.8);
+          const samples = sampleQuadBezier(anchor.x, anchor.y, ctrlX, ctrlY, cx, cy, Math.max(6, Math.min(14, Math.ceil(len * 4))));
+          if (isPathClear(samples, extWidth * 0.42, qr, safeR, { r, c })) {
+            return { x: ctrlX, y: ctrlY, samples, curveOffset: off };
+          }
+        }
+        return null;
       }
 
-      const isArc = opts.extensionStyle === 'arc';
-      const extWidth = isArc
-        ? Math.min(0.28, Math.max(0.20, cp.width * 0.48))
-        : Math.min(0.32, Math.max(0.22, cp.width * 0.54));
-      const mx = (cp.x + cx) * 0.5;
-      const my = (cp.y + cy) * 0.5;
-      const vx = cx - cp.x;
-      const vy = cy - cp.y;
-      const len = Math.hypot(vx, vy) || 1;
-      const nx = -vy / len;
-      const ny = vx / len;
+      // Prim-like iterative growth: always sprout from the closest existing stroke/vine tip!
+      let remaining = uncoveredDark.slice();
+      const stuck = [];
 
-      // 'arc' prefers smooth sweeping curves; 'tendril' prefers subtle organic curves
-      const offsets = isArc
-        ? [0.46, -0.46, 0.78, -0.78, 0.24, -0.24, 0]
-        : [0.18, -0.18, 0, 0.42, -0.42, 0.72, -0.72];
-      let chosenCtrl = null;
-      for (const off of offsets) {
-        const ctrlX = mx + nx * off * Math.min(1.2, len * 0.85);
-        const ctrlY = my + ny * off * Math.min(1.2, len * 0.85);
-        const samples = sampleQuadBezier(cp.x, cp.y, ctrlX, ctrlY, cx, cy, 8);
-        if (isPathClear(samples, extWidth * 0.45, qr, opts.whiteSafeRadius, { r, c })) {
-          chosenCtrl = { x: ctrlX, y: ctrlY, curveOffset: off };
-          break;
+      // Precompute closest anchor for each cell (updated incrementally when a branch is added)
+      const bestAnchors = remaining.map((cell) => closestPointOnStrokes(cell.cx, cell.cy, branchPool));
+
+      while (remaining.length > 0) {
+        // Pick remaining cell closest to current living vine network
+        let bestIdx = -1;
+        let bestDist = Infinity;
+        for (let i = 0; i < remaining.length; i++) {
+          const a = bestAnchors[i];
+          if (a && a.dist < bestDist) {
+            bestDist = a.dist;
+            bestIdx = i;
+          }
+        }
+        if (bestIdx === -1) break;
+
+        const cell = remaining[bestIdx];
+        const anchor = bestAnchors[bestIdx];
+        remaining.splice(bestIdx, 1);
+        bestAnchors.splice(bestIdx, 1);
+
+        const nextDepth = (anchor.depth || 0) + 1;
+        // Thick, lush, rounded vine with zero pinhead node dot at the tip
+        const extWidth = Math.max(0.32, Math.min(0.42, (anchor.width || 0.42) * 0.94));
+        const vineColor = anchor.color || opts.inkColor;
+
+        let addedBranch = null;
+        // Try direct smooth Bezier curve (only for reasonably short hops so vines branch organically!)
+        const directMax = 3.2;
+        if (anchor.dist <= directMax) {
+          const direct = tryDirectVine(anchor, cell, extWidth, 0.02);
+          if (direct) {
+            const extObj = {
+              x0: anchor.x,
+              y0: anchor.y,
+              cx: direct.x,
+              cy: direct.y,
+              x1: cell.cx,
+              y1: cell.cy,
+              width: extWidth,
+              capRadius: 0,
+              color: vineColor,
+              depth: nextDepth,
+              r: cell.r,
+              c: cell.c,
+            };
+            extensions.push(extObj);
+            addedBranch = { points: direct.samples, width: extWidth, color: vineColor, depth: nextDepth };
+            cellStatus[cell.r][cell.c].status = 'extended';
+            cellStatus[cell.r][cell.c].note = `植物生長延伸 (深度 ${nextDepth})`;
+          }
+        }
+
+        if (!addedBranch) {
+          // Defer to Pass B (A* obstacle-avoiding vine routing!)
+          stuck.push(cell);
+          continue;
+        }
+
+        // Grow the vine network and incrementally update nearest anchor for remaining cells
+        branchPool.push(addedBranch);
+        const lastArr = [addedBranch];
+        for (let i = 0; i < remaining.length; i++) {
+          const alt = closestPointOnStrokes(remaining[i].cx, remaining[i].cy, lastArr);
+          if (alt && (!bestAnchors[i] || alt.dist < bestAnchors[i].dist)) {
+            bestAnchors[i] = alt;
+          }
         }
       }
 
-      if (chosenCtrl) {
-        extensions.push({
-          x0: cp.x,
-          y0: cp.y,
-          cx: chosenCtrl.x,
-          cy: chosenCtrl.y,
-          x1: cx,
-          y1: cy,
-          width: extWidth,
-          capRadius: Math.max(opts.darkCoreRadius, 0.25),
-          color: opts.inkColor,
-          r,
-          c,
+      // Pass B: Route blocked / distant cells via 8-neighborhood A* on 0.5-module sub-grid
+      // Sort closest-to-network first so each routed vine can host subsequent nearby cells!
+      for (let pass = 0; pass < 2 && stuck.length > 0; pass++) {
+        stuck.sort((a, b) => {
+          const da = closestPointOnStrokes(a.cx, a.cy, branchPool);
+          const db = closestPointOnStrokes(b.cx, b.cy, branchPool);
+          return (da ? da.dist : Infinity) - (db ? db.dist : Infinity);
         });
-        cellStatus[r][c].status = 'extended';
-        cellStatus[r][c].note =
-          Math.abs(chosenCtrl.curveOffset) > 0.05 ? '弧線延伸避白點' : '短線延伸補黑點';
-      } else {
-        fallbackDark.push(cell);
+        const stillStuck = [];
+        for (const cell of stuck) {
+          const anchor = closestPointOnStrokes(cell.cx, cell.cy, branchPool);
+          if (!anchor) {
+            stillStuck.push(cell);
+            continue;
+          }
+          const nextDepth = (anchor.depth || 0) + 1;
+          const vineColor = anchor.color || opts.inkColor;
+          const extWidth = Math.max(0.28, Math.min(0.38, (anchor.width || 0.36) * 0.94));
+
+          // First re-check direct vine (now that new branches may have grown closer!)
+          const direct = anchor.dist <= 2.6 ? tryDirectVine(anchor, cell, extWidth, 0.05) : null;
+          if (direct) {
+            extensions.push({
+              x0: anchor.x,
+              y0: anchor.y,
+              cx: direct.x,
+              cy: direct.y,
+              x1: cell.cx,
+              y1: cell.cy,
+              width: extWidth,
+              capRadius: 0,
+              color: vineColor,
+              depth: nextDepth,
+              r: cell.r,
+              c: cell.c,
+            });
+            branchPool.push({ points: direct.samples, width: extWidth, color: vineColor, depth: nextDepth });
+            cellStatus[cell.r][cell.c].status = 'extended';
+            cellStatus[cell.r][cell.c].note = `植物生長分枝 (深度 ${nextDepth})`;
+            continue;
+          }
+
+          // A* graph pathfinding around white cell centers and protected structural zones
+          const vinePath = findVinePath(
+            anchor.x,
+            anchor.y,
+            cell.cx,
+            cell.cy,
+            qr,
+            opts.whiteSafeRadius,
+            extWidth * 0.45,
+            { r: cell.r, c: cell.c }
+          );
+
+          if (vinePath && vinePath.length >= 2) {
+            extensions.push({
+              points: vinePath,
+              x0: vinePath[0].x,
+              y0: vinePath[0].y,
+              x1: cell.cx,
+              y1: cell.cy,
+              width: extWidth,
+              capRadius: 0,
+              color: vineColor,
+              depth: nextDepth,
+              r: cell.r,
+              c: cell.c,
+            });
+            branchPool.push({ points: vinePath, width: extWidth, color: vineColor, depth: nextDepth });
+            cellStatus[cell.r][cell.c].status = 'extended';
+            cellStatus[cell.r][cell.c].note = `繞障藤蔓生長 (深度 ${nextDepth})`;
+          } else {
+            // Last resort thin direct tendril on final pass so NO isolated dot appears
+            if (pass === 1) {
+              const mx = (anchor.x + cell.cx) * 0.5;
+              const my = (anchor.y + cell.cy) * 0.5;
+              const lastSamples = sampleQuadBezier(anchor.x, anchor.y, mx, my, cell.cx, cell.cy, 6);
+              extensions.push({
+                x0: anchor.x,
+                y0: anchor.y,
+                cx: mx,
+                cy: my,
+                x1: cell.cx,
+                y1: cell.cy,
+                width: 0.24,
+                capRadius: 0,
+                color: vineColor,
+                depth: nextDepth,
+                r: cell.r,
+                c: cell.c,
+              });
+              branchPool.push({ points: lastSamples, width: 0.24, color: vineColor, depth: nextDepth });
+              cellStatus[cell.r][cell.c].status = 'extended';
+              cellStatus[cell.r][cell.c].note = '細絲連結補點';
+            } else {
+              stillStuck.push(cell);
+            }
+          }
+        }
+        stuck.length = 0;
+        for (const cItem of stillStuck) stuck.push(cItem);
+      }
+    } else {
+      // Legacy modes ('tendril' | 'arc' | 'dot')
+      uncoveredDark.sort((a, b) => a.dToStroke - b.dToStroke);
+
+      for (const cell of uncoveredDark) {
+        const { r, c, cx, cy } = cell;
+        if (renderedStrokes.length === 0 || extendRadius <= 0.1) {
+          fallbackDark.push(cell);
+          continue;
+        }
+
+        const cp = closestPointOnStrokes(cx, cy, renderedStrokes);
+        if (!cp || cp.dist > extendRadius) {
+          fallbackDark.push(cell);
+          continue;
+        }
+
+        const isArc = opts.extensionStyle === 'arc';
+        const extWidth = isArc
+          ? Math.min(0.28, Math.max(0.20, cp.width * 0.48))
+          : Math.min(0.32, Math.max(0.22, cp.width * 0.54));
+        const mx = (cp.x + cx) * 0.5;
+        const my = (cp.y + cy) * 0.5;
+        const vx = cx - cp.x;
+        const vy = cy - cp.y;
+        const len = Math.hypot(vx, vy) || 1;
+        const nx = -vy / len;
+        const ny = vx / len;
+
+        // 'arc' prefers smooth sweeping curves; 'tendril' prefers subtle organic curves
+        const offsets = isArc
+          ? [0.46, -0.46, 0.78, -0.78, 0.24, -0.24, 0]
+          : [0.18, -0.18, 0, 0.42, -0.42, 0.72, -0.72];
+        let chosenCtrl = null;
+        for (const off of offsets) {
+          const ctrlX = mx + nx * off * Math.min(1.2, len * 0.85);
+          const ctrlY = my + ny * off * Math.min(1.2, len * 0.85);
+          const samples = sampleQuadBezier(cp.x, cp.y, ctrlX, ctrlY, cx, cy, 8);
+          if (isPathClear(samples, extWidth * 0.45, qr, opts.whiteSafeRadius, { r, c })) {
+            chosenCtrl = { x: ctrlX, y: ctrlY, curveOffset: off };
+            break;
+          }
+        }
+
+        if (chosenCtrl) {
+          extensions.push({
+            x0: cp.x,
+            y0: cp.y,
+            cx: chosenCtrl.x,
+            cy: chosenCtrl.y,
+            x1: cx,
+            y1: cy,
+            width: extWidth,
+            capRadius: Math.max(opts.darkCoreRadius, 0.25),
+            color: cp.color || opts.inkColor,
+            r,
+            c,
+          });
+          cellStatus[r][c].status = 'extended';
+          cellStatus[r][c].note =
+            Math.abs(chosenCtrl.curveOffset) > 0.05 ? '弧線延伸避白點' : '短線延伸補黑點';
+        } else {
+          fallbackDark.push(cell);
+        }
       }
     }
 
@@ -1015,40 +1461,101 @@
       }
     }
 
-    // 3. Curved extensions / tendrils from user lines -> dark centers
-    for (const ext of result.extensions) {
-      ctx.strokeStyle = activeInk;
+    // 3. Curved extensions / plant-growth vines from user lines -> dark centers
+    const growthProgress =
+      typeof viewOpts.growthProgress === 'number'
+        ? Math.max(0, Math.min(1, viewOpts.growthProgress))
+        : 1;
+    const totalExts = result.extensions.length;
+    const visibleFloat = growthProgress * totalExts;
+    for (let eIdx = 0; eIdx < totalExts; eIdx++) {
+      if (growthProgress < 1 && eIdx >= visibleFloat) break;
+      const ext = result.extensions[eIdx];
+      // Smooth per-branch grow-in fraction (0..1)
+      const localT = growthProgress >= 1 ? 1 : Math.min(1, Math.max(0, (visibleFloat - eIdx) * 1.4));
+      const extColor = binarized ? '#000000' : (ext.color || activeInk);
+      ctx.strokeStyle = extColor;
       ctx.lineWidth = ext.width * scale;
       ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
       ctx.beginPath();
-      ctx.moveTo((ext.x0 + qz) * scale, (ext.y0 + qz) * scale);
-      ctx.quadraticCurveTo(
-        (ext.cx + qz) * scale,
-        (ext.cy + qz) * scale,
-        (ext.x1 + qz) * scale,
-        (ext.y1 + qz) * scale
-      );
+      if (ext.points && ext.points.length >= 2) {
+        if (localT >= 0.999) {
+          ctx.moveTo((ext.points[0].x + qz) * scale, (ext.points[0].y + qz) * scale);
+          for (let i = 1; i < ext.points.length; i++) {
+            ctx.lineTo((ext.points[i].x + qz) * scale, (ext.points[i].y + qz) * scale);
+          }
+        } else {
+          const maxSeg = localT * (ext.points.length - 1);
+          const fullSegs = Math.floor(maxSeg);
+          const frac = maxSeg - fullSegs;
+          ctx.moveTo((ext.points[0].x + qz) * scale, (ext.points[0].y + qz) * scale);
+          for (let i = 1; i <= fullSegs; i++) {
+            ctx.lineTo((ext.points[i].x + qz) * scale, (ext.points[i].y + qz) * scale);
+          }
+          if (fullSegs < ext.points.length - 1) {
+            const a = ext.points[fullSegs];
+            const b = ext.points[fullSegs + 1];
+            ctx.lineTo((a.x + (b.x - a.x) * frac + qz) * scale, (a.y + (b.y - a.y) * frac + qz) * scale);
+          }
+        }
+      } else if (localT >= 0.999) {
+        ctx.moveTo((ext.x0 + qz) * scale, (ext.y0 + qz) * scale);
+        ctx.quadraticCurveTo(
+          (ext.cx + qz) * scale,
+          (ext.cy + qz) * scale,
+          (ext.x1 + qz) * scale,
+          (ext.y1 + qz) * scale
+        );
+      } else {
+        // De Casteljau split for partial quadratic Bezier growth animation
+        const ax = ext.x0 + (ext.cx - ext.x0) * localT;
+        const ay = ext.y0 + (ext.cy - ext.y0) * localT;
+        const bx = ext.cx + (ext.x1 - ext.cx) * localT;
+        const by = ext.cy + (ext.y1 - ext.cy) * localT;
+        const px = ax + (bx - ax) * localT;
+        const py = ay + (by - ay) * localT;
+        ctx.moveTo((ext.x0 + qz) * scale, (ext.y0 + qz) * scale);
+        ctx.quadraticCurveTo((ax + qz) * scale, (ay + qz) * scale, (px + qz) * scale, (py + qz) * scale);
+      }
       ctx.stroke();
-      // Small core dot cap guarantees scanner hits center cleanly
-      ctx.fillStyle = activeInk;
-      ctx.beginPath();
-      ctx.arc((ext.x1 + qz) * scale, (ext.y1 + qz) * scale, ext.capRadius * scale, 0, Math.PI * 2);
-      ctx.fill();
+      // Only draw separate endpoint dot cap when explicitly requested (legacy modes)
+      if (ext.capRadius && ext.capRadius > 0.01 && localT >= 0.95) {
+        ctx.fillStyle = extColor;
+        ctx.beginPath();
+        ctx.arc((ext.x1 + qz) * scale, (ext.y1 + qz) * scale, ext.capRadius * scale, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
 
-    // 4. Minimally warped & cleanly split user strokes
+    // 4. Minimally warped & cleanly split user strokes (supports variable pressure width!)
     ctx.lineCap = 'round';
     ctx.lineJoin = 'round';
     for (const s of result.renderedStrokes) {
       if (s.points.length < 2) continue;
       ctx.strokeStyle = binarized ? '#000000' : s.color || activeInk;
-      ctx.lineWidth = s.width * scale;
-      ctx.beginPath();
-      ctx.moveTo((s.points[0].x + qz) * scale, (s.points[0].y + qz) * scale);
-      for (let i = 1; i < s.points.length; i++) {
-        ctx.lineTo((s.points[i].x + qz) * scale, (s.points[i].y + qz) * scale);
+      const hasVarWidth = s.points.some((p) => typeof p.w === 'number' && Math.abs(p.w - s.width) > 0.025);
+      if (!hasVarWidth) {
+        ctx.lineWidth = s.width * scale;
+        ctx.beginPath();
+        ctx.moveTo((s.points[0].x + qz) * scale, (s.points[0].y + qz) * scale);
+        for (let i = 1; i < s.points.length; i++) {
+          ctx.lineTo((s.points[i].x + qz) * scale, (s.points[i].y + qz) * scale);
+        }
+        ctx.stroke();
+      } else {
+        for (let i = 0; i < s.points.length - 1; i++) {
+          const a = s.points[i];
+          const b = s.points[i + 1];
+          const wa = typeof a.w === 'number' ? a.w : s.width;
+          const wb = typeof b.w === 'number' ? b.w : s.width;
+          ctx.lineWidth = ((wa + wb) * 0.5) * scale;
+          ctx.beginPath();
+          ctx.moveTo((a.x + qz) * scale, (a.y + qz) * scale);
+          ctx.lineTo((b.x + qz) * scale, (b.y + qz) * scale);
+          ctx.stroke();
+        }
       }
-      ctx.stroke();
     }
 
     // 5. Crisp white clearance holes at split white-cell centers (ensures thick brushes never bleed!)
@@ -1153,16 +1660,26 @@
     }
     lines.push(`  </g>`);
 
-    // Curved extensions
+    // Curved extensions / plant-growth vines
     if (result.extensions.length > 0) {
-      lines.push(`  <g fill="none" stroke="${ink}" stroke-linecap="round">`);
+      lines.push(`  <g fill="none" stroke-linecap="round" stroke-linejoin="round">`);
       for (const ext of result.extensions) {
-        lines.push(
-          `    <path d="M ${fmt(ext.x0 + qz)} ${fmt(ext.y0 + qz)} Q ${fmt(ext.cx + qz)} ${fmt(ext.cy + qz)} ${fmt(ext.x1 + qz)} ${fmt(ext.y1 + qz)}" stroke-width="${fmt(ext.width)}" />`
-        );
-        lines.push(
-          `    <circle cx="${fmt(ext.x1 + qz)}" cy="${fmt(ext.y1 + qz)}" r="${fmt(ext.capRadius)}" fill="${ink}" stroke="none" />`
-        );
+        const ec = ext.color || ink;
+        if (ext.points && ext.points.length >= 2) {
+          const d = ext.points
+            .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${fmt(p.x + qz)} ${fmt(p.y + qz)}`)
+            .join(' ');
+          lines.push(`    <path d="${d}" stroke="${ec}" stroke-width="${fmt(ext.width)}" />`);
+        } else {
+          lines.push(
+            `    <path d="M ${fmt(ext.x0 + qz)} ${fmt(ext.y0 + qz)} Q ${fmt(ext.cx + qz)} ${fmt(ext.cy + qz)} ${fmt(ext.x1 + qz)} ${fmt(ext.y1 + qz)}" stroke="${ec}" stroke-width="${fmt(ext.width)}" />`
+          );
+        }
+        if (ext.capRadius && ext.capRadius > 0.01) {
+          lines.push(
+            `    <circle cx="${fmt(ext.x1 + qz)}" cy="${fmt(ext.y1 + qz)}" r="${fmt(ext.capRadius)}" fill="${ec}" stroke="none" />`
+          );
+        }
       }
       lines.push(`  </g>`);
     }
@@ -1180,10 +1697,24 @@
     lines.push(`  <g fill="none" stroke-linecap="round" stroke-linejoin="round"${maskAttr}>`);
     for (const s of result.renderedStrokes) {
       if (s.points.length < 2) continue;
-      const d = s.points
-        .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${fmt(p.x + qz)} ${fmt(p.y + qz)}`)
-        .join(' ');
-      lines.push(`    <path d="${d}" stroke="${s.color || ink}" stroke-width="${fmt(s.width)}" />`);
+      const sc = s.color || ink;
+      const hasVarWidth = s.points.some((p) => typeof p.w === 'number' && Math.abs(p.w - s.width) > 0.025);
+      if (!hasVarWidth) {
+        const d = s.points
+          .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${fmt(p.x + qz)} ${fmt(p.y + qz)}`)
+          .join(' ');
+        lines.push(`    <path d="${d}" stroke="${sc}" stroke-width="${fmt(s.width)}" />`);
+      } else {
+        for (let i = 0; i < s.points.length - 1; i++) {
+          const a = s.points[i];
+          const b = s.points[i + 1];
+          const wa = typeof a.w === 'number' ? a.w : s.width;
+          const wb = typeof b.w === 'number' ? b.w : s.width;
+          lines.push(
+            `    <line x1="${fmt(a.x + qz)}" y1="${fmt(a.y + qz)}" x2="${fmt(b.x + qz)}" y2="${fmt(b.y + qz)}" stroke="${sc}" stroke-width="${fmt((wa + wb) * 0.5)}" />`
+          );
+        }
+      }
     }
     lines.push(`  </g>`);
 
