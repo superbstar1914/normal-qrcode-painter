@@ -1,0 +1,292 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>墨線 QR 產生器 — 手繪塗鴉 × 最小扭曲 × 定位點驗證</title>
+  <meta name="description" content="在畫布上自由繪畫或上傳圖片，透過 GF(2) QArt 位元最佳化與最小線條扭曲/拆開/延伸演算法，保留原畫並穩定導向 https://youtu.be/dQw4w9WgXcQ。" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%23fcfbf7'/%3E%3Crect x='4' y='4' width='24' height='24' rx='2' fill='none' stroke='%2316181d' stroke-width='4'/%3E%3Crect x='11' y='11' width='10' height='10' rx='1' fill='%2316181d'/%3E%3C/svg%3E" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Studio Header -->
+    <header class="topbar">
+      <div class="brand-group">
+        <div class="brand-mark" aria-hidden="true">
+          <span class="mark-outer"></span>
+          <span class="mark-inner"></span>
+        </div>
+        <div>
+          <h1 id="app-title" title="雙擊或按 Ctrl+Shift+U 開啟彩蛋">墨線 QR 產生器<button id="easter-trigger" class="easter-dot" type="button" aria-label="切換自訂網址模式" title="♪">♪</button></h1>
+          <p class="brand-sub">手繪塗鴉 · 最小線條扭曲 · 經典定位點</p>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <div id="decode-status" class="status-pill status-checking" role="status" aria-live="polite">
+          <span class="status-dot"></span>
+          <span id="decode-status-text">檢測中…</span>
+        </div>
+        <div class="export-actions">
+          <button id="btn-export-svg" class="btn btn-secondary" type="button">匯出 SVG</button>
+          <button id="btn-export-png" class="btn btn-primary" type="button">下載 PNG</button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Hidden Easter-Egg URL Bar (locked to Rickroll by default) -->
+    <section id="easter-bar" class="easter-bar" hidden aria-label="隱藏自訂網址設定">
+      <div class="easter-inner">
+        <label for="custom-url-input" class="easter-label">
+          <strong>彩蛋模式</strong> 目標網址（V5-M 建議 ≤ 80 字元）
+        </label>
+        <input id="custom-url-input" type="url" value="https://youtu.be/dQw4w9WgXcQ" spellcheck="false" autocomplete="off" />
+        <button id="btn-apply-url" class="btn btn-secondary btn-sm" type="button">套用</button>
+        <button id="btn-reset-rickroll" class="btn btn-ghost btn-sm" type="button">鎖回 Rickroll</button>
+        <button id="btn-close-easter" class="btn btn-ghost btn-sm" type="button" aria-label="關閉">收合</button>
+      </div>
+      <p id="url-error" class="url-error" hidden></p>
+    </section>
+
+    <!-- Main 2-Column Studio Workspace -->
+    <main class="workspace">
+      <!-- Left: Hero Drawing Stage -->
+      <section class="stage-column" aria-label="手繪畫布區">
+        <div class="canvas-frame">
+          <div id="canvas-wrap" class="canvas-wrap">
+            <canvas id="qr-canvas" width="900" height="900" aria-label="互動式 QR 手繪畫布"></canvas>
+            <div id="live-cursor" class="live-cursor" hidden></div>
+            <div id="keypoint-tooltip" class="kp-tooltip" hidden role="tooltip"></div>
+          </div>
+
+          <!-- View mode bar overlaid cleanly at bottom edge of canvas card -->
+          <div class="stage-footer">
+            <div class="segmented view-switch" role="tablist" aria-label="檢視模式">
+              <button type="button" class="seg-btn active" data-view="art" id="view-art">成品</button>
+              <button type="button" class="seg-btn" data-view="keypoints" id="view-keypoints">關鍵點檢視</button>
+              <button type="button" class="seg-btn" data-view="scanner" id="view-scanner">掃描視角</button>
+            </div>
+            <label class="toggle-chip" for="chk-ghost">
+              <input id="chk-ghost" type="checkbox" />
+              <span>原畫疊影</span>
+            </label>
+            <label class="toggle-chip" for="chk-grid">
+              <input id="chk-grid" type="checkbox" />
+              <span>格線</span>
+            </label>
+          </div>
+        </div>
+
+        <!-- Drawing Tools Strip -->
+        <div class="toolbar-card">
+          <div class="tool-group" role="group" aria-label="繪圖工具">
+            <button id="tool-draw" class="tool-btn active" type="button" title="畫筆 (B)">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19l7-7 3 3-7 7-3-3z"/><path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"/></svg>
+              <span>畫筆</span>
+            </button>
+            <button id="tool-erase" class="tool-btn" type="button" title="橡皮擦 (E)">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20H7L3 16c-.8-.8-.8-2 0-2.8L13.4 2.8c.8-.8 2-.8 2.8 0L21 7.6c.8.8.8 2 0 2.8L11 20"/></svg>
+              <span>橡皮擦</span>
+            </button>
+            <span class="tool-sep" aria-hidden="true"></span>
+            <button id="btn-undo" class="tool-btn icon-only" type="button" title="復原 (Ctrl+Z)" aria-label="復原">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/></svg>
+            </button>
+            <button id="btn-redo" class="tool-btn icon-only" type="button" title="重做 (Ctrl+Y)" aria-label="重做">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 7v6h-6"/><path d="M3 17a9 9 0 0 1 9-9 9 9 0 0 1 6 2.3l3 2.7"/></svg>
+            </button>
+            <button id="btn-clear" class="tool-btn" type="button" title="清空畫布">清空</button>
+            <span class="tool-sep" aria-hidden="true"></span>
+            <label for="image-upload" class="tool-btn upload-btn" title="上傳圖片轉成手繪線稿">
+              <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><path d="M21 15l-5-5L5 21"/></svg>
+              <span>匯入圖片</span>
+              <input id="image-upload" type="file" accept="image/*" hidden />
+            </label>
+          </div>
+
+          <div class="preset-group" aria-label="範例圖案">
+            <span class="preset-label">範本</span>
+            <button type="button" class="preset-chip active" data-preset="heart">愛心</button>
+            <button type="button" class="preset-chip" data-preset="smiley">笑臉</button>
+            <button type="button" class="preset-chip" data-preset="star">星星</button>
+            <button type="button" class="preset-chip" data-preset="spiral">漩渦</button>
+            <button type="button" class="preset-chip" data-preset="hi">HI</button>
+          </div>
+        </div>
+
+        <!-- Optional Image Tracing Controls (shown when user uploads an image) -->
+        <div id="image-panel" class="image-panel" hidden>
+          <div class="image-panel-head">
+            <span id="image-filename">已載入圖片</span>
+            <button id="btn-clear-image" class="btn btn-ghost btn-sm" type="button">移除底圖</button>
+          </div>
+          <div class="image-panel-controls">
+            <div class="segmented seg-sm" role="group" aria-label="圖片轉換模式">
+              <button type="button" class="seg-btn active" data-imgmode="edge">線稿輪廓</button>
+              <button type="button" class="seg-btn" data-imgmode="fill">剪影筆觸</button>
+            </div>
+            <label class="inline-slider" for="slider-img-thresh">
+              <span>閾值 <strong id="val-img-thresh">125</strong></span>
+              <input id="slider-img-thresh" type="range" min="30" max="225" value="125" />
+            </label>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right: Algorithm & Keypoint Inspector Control Rail -->
+      <aside class="control-column" aria-label="演算法與關鍵點設定">
+        <!-- Live Metrics Summary -->
+        <section class="panel metrics-panel">
+          <div class="panel-head">
+            <h2>演算法即時診斷</h2>
+            <span id="metric-mask" class="mono-tag">Mask 0</span>
+          </div>
+          <div class="metrics-grid">
+            <div class="metric-item">
+              <span class="metric-label">原畫保留率</span>
+              <strong id="metric-intact" class="metric-value accent">—</strong>
+            </div>
+            <div class="metric-item">
+              <span class="metric-label">平均位移</span>
+              <strong id="metric-warp" class="metric-value">—</strong>
+            </div>
+            <div class="metric-item">
+              <span class="metric-label">線條拆開</span>
+              <strong id="metric-splits" class="metric-value">—</strong>
+            </div>
+            <div class="metric-item">
+              <span class="metric-label">線條延伸</span>
+              <strong id="metric-exts" class="metric-value">—</strong>
+            </div>
+          </div>
+          <div class="rs-bar-wrap">
+            <div class="rs-bar-meta">
+              <span>RS 容錯使用量</span>
+              <span id="metric-rs" class="mono-tag">0 / 24 bytes</span>
+            </div>
+            <div class="rs-track">
+              <div id="rs-fill" class="rs-fill" style="width: 0%"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Keypoint Legend & Filter -->
+        <section class="panel" id="kp-legend-panel">
+          <div class="panel-head">
+            <h2>關鍵點分類</h2>
+            <button id="btn-kp-all" class="btn-link" type="button">全部顯示</button>
+          </div>
+          <div class="kp-chips" id="kp-chips">
+            <button type="button" class="kp-chip active" data-kp="match"><i class="dot kp-match"></i>原畫吻合 <em id="cnt-match">0</em></button>
+            <button type="button" class="kp-chip active" data-kp="qart_match"><i class="dot kp-qart"></i>QArt 最佳化 <em id="cnt-qart">0</em></button>
+            <button type="button" class="kp-chip active" data-kp="warped"><i class="dot kp-warped"></i>微幅扭曲 <em id="cnt-warped">0</em></button>
+            <button type="button" class="kp-chip active" data-kp="extended"><i class="dot kp-extended"></i>線條延伸 <em id="cnt-extended">0</em></button>
+            <button type="button" class="kp-chip active" data-kp="split"><i class="dot kp-split"></i>線條拆開 <em id="cnt-split">0</em></button>
+            <button type="button" class="kp-chip active" data-kp="ecc_preserved"><i class="dot kp-ecc"></i>容錯保留 <em id="cnt-ecc">0</em></button>
+            <button type="button" class="kp-chip active" data-kp="fallback"><i class="dot kp-fallback"></i>遠距微點 <em id="cnt-fallback">0</em></button>
+          </div>
+          <p class="hint-text">切換左側「關鍵點檢視」後，將滑鼠移到畫布任意點上即可查看座標與處理方式。</p>
+        </section>
+
+        <!-- Line Warp / Extend / Split Controls -->
+        <section class="panel">
+          <div class="panel-head">
+            <h2>線條扭曲與風格</h2>
+          </div>
+
+          <div class="control-row">
+            <span class="control-label">延伸方式</span>
+            <div class="segmented seg-sm" role="group" aria-label="延伸方式">
+              <button type="button" class="seg-btn" data-ext="dot">純點</button>
+              <button type="button" class="seg-btn active" data-ext="tendril">有機分枝</button>
+              <button type="button" class="seg-btn" data-ext="arc">弧線</button>
+            </div>
+          </div>
+
+          <div class="control-row">
+            <span class="control-label">背景筆觸</span>
+            <div class="segmented seg-sm" role="group" aria-label="背景筆觸">
+              <button type="button" class="seg-btn active" data-far="flow">流線</button>
+              <button type="button" class="seg-btn" data-far="dot">微點</button>
+              <button type="button" class="seg-btn" data-far="dash">連段</button>
+              <button type="button" class="seg-btn" data-far="tick">切線</button>
+            </div>
+          </div>
+
+          <div class="slider-list">
+            <label class="slider-row" for="slider-brush">
+              <span>畫筆粗細 <strong id="val-brush">0.56</strong> mod</span>
+              <input id="slider-brush" type="range" min="0.28" max="1.25" step="0.02" value="0.56" />
+            </label>
+            <label class="slider-row" for="slider-warp">
+              <span>最大扭曲位移 <strong id="val-warp">0.42</strong> mod</span>
+              <input id="slider-warp" type="range" min="0" max="0.82" step="0.02" value="0.42" />
+            </label>
+            <label class="slider-row" for="slider-extend">
+              <span>延伸搜尋半徑 <strong id="val-extend">1.55</strong> mod</span>
+              <input id="slider-extend" type="range" min="0" max="2.8" step="0.05" value="1.55" />
+            </label>
+            <label class="slider-row" for="slider-dot">
+              <span>背景微點大小 <strong id="val-dot">0.27</strong> mod</span>
+              <input id="slider-dot" type="range" min="0.20" max="0.42" step="0.01" value="0.27" />
+            </label>
+            <label class="slider-row" for="slider-ecc-preserve">
+              <span>容錯保真保留 <strong id="val-ecc-preserve">20%</strong></span>
+              <input id="slider-ecc-preserve" type="range" min="0" max="65" step="5" value="20" />
+            </label>
+          </div>
+        </section>
+
+        <!-- QR Core & Theme Settings -->
+        <section class="panel">
+          <div class="panel-head">
+            <h2>QR 核心與配色</h2>
+          </div>
+
+          <div class="control-row">
+            <span class="control-label">密度版本</span>
+            <div class="segmented seg-sm" role="group" aria-label="QR 密度版本">
+              <button type="button" class="seg-btn" data-ver="4">V4</button>
+              <button type="button" class="seg-btn active" data-ver="5">V5</button>
+              <button type="button" class="seg-btn" data-ver="6">V6</button>
+            </div>
+          </div>
+
+          <div class="control-row">
+            <span class="control-label">容錯等級</span>
+            <div class="segmented seg-sm" role="group" aria-label="容錯等級">
+              <button type="button" class="seg-btn active" data-ecc="M">M</button>
+              <button type="button" class="seg-btn" data-ecc="Q">Q</button>
+              <button type="button" class="seg-btn" data-ecc="H">H</button>
+            </div>
+          </div>
+
+          <label class="switch-row" for="chk-qart">
+            <div>
+              <strong>QArt 位元最佳化</strong>
+              <small>用 GF(2) 線性求解讓 QR 自己貼合原畫</small>
+            </div>
+            <input id="chk-qart" type="checkbox" checked />
+          </label>
+
+          <div class="control-row theme-row">
+            <span class="control-label">墨紙配色</span>
+            <div class="swatch-group" role="group" aria-label="配色主題">
+              <button type="button" class="swatch active" data-ink="#16181d" data-bg="#fcfbf7" title="松煙墨 × 溫宣紙" style="--sw-ink:#16181d;--sw-bg:#fcfbf7;"></button>
+              <button type="button" class="swatch" data-ink="#0f2942" data-bg="#f4f7fa" title="藍晒靛 × 繪圖紙" style="--sw-ink:#0f2942;--sw-bg:#f4f7fa;"></button>
+              <button type="button" class="swatch" data-ink="#1e3124" data-bg="#f5f7f1" title="松葉綠 × 和紙" style="--sw-ink:#1e3124;--sw-bg:#f5f7f1;"></button>
+              <button type="button" class="swatch" data-ink="#7c1d1d" data-bg="#fdf8f5" title="朱墨紅 × 棉紙" style="--sw-ink:#7c1d1d;--sw-bg:#fdf8f5;"></button>
+            </div>
+          </div>
+        </section>
+      </aside>
+    </main>
+  </div>
+
+  <script src="vendor/jsQR.js"></script>
+  <script src="src/qr-engine.js"></script>
+  <script src="src/warp-engine.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
