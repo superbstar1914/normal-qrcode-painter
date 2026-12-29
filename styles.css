@@ -25,6 +25,10 @@
   box-sizing: border-box;
 }
 
+[hidden] {
+  display: none !important;
+}
+
 html, body {
   margin: 0;
   padding: 0;
@@ -986,36 +990,52 @@ input[type="range"]::-webkit-slider-thumb:hover {
   flex-wrap: wrap;
 }
 
-/* ---------- Slide-Over Settings Drawer ---------- */
+/* ---------- Floating Settings Window (Modal) ---------- */
 .drawer-backdrop {
   position: fixed;
   inset: 0;
-  background: rgba(22, 24, 29, 0.28);
-  backdrop-filter: blur(2px);
+  background: rgba(22, 24, 29, 0.36);
+  backdrop-filter: blur(4px);
   z-index: 90;
 }
 
 .settings-drawer {
   position: fixed;
-  top: 0;
-  right: 0;
-  bottom: 0;
-  width: min(390px, 92vw);
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  width: min(460px, 92vw);
+  max-height: min(86vh, 780px);
   background: var(--bg-app);
-  border-left: 1px solid var(--border);
-  box-shadow: -12px 0 36px rgba(22, 24, 29, 0.16);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  box-shadow: 0 24px 64px rgba(22, 24, 29, 0.24), 0 4px 16px rgba(22, 24, 29, 0.08);
   z-index: 100;
   display: flex;
   flex-direction: column;
+  overflow: hidden;
+  animation: modal-pop 0.16s ease-out;
+}
+
+@keyframes modal-pop {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -48%) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
 }
 
 .drawer-header {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 14px 16px;
+  padding: 14px 18px;
   background: var(--bg-surface);
   border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
 }
 
 .drawer-header h2 {
@@ -1025,7 +1045,7 @@ input[type="range"]::-webkit-slider-thumb:hover {
 }
 
 .drawer-body {
-  padding: 14px 14px 28px;
+  padding: 14px 16px 20px;
   overflow-y: auto;
   display: flex;
   flex-direction: column;
