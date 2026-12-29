@@ -824,7 +824,7 @@
 
   // Confirm button -> compute QR!
   btnConfirm.addEventListener('click', () => {
-    recompute();
+    recompute(false, true);
   });
 
   // View mode switch
@@ -961,6 +961,12 @@
       setSegmentedActive('[data-imgmode]', state.imageMode, 'data-imgmode');
       applyUploadedImage();
     });
+  });
+
+  document.getElementById('slider-img-scale').addEventListener('input', (e) => {
+    state.imageScale = Number(e.target.value);
+    document.getElementById('val-img-scale').textContent = `${state.imageScale}%`;
+    applyUploadedImage();
   });
 
   document.getElementById('slider-img-thresh').addEventListener('input', (e) => {
@@ -1131,7 +1137,7 @@
     if (e.target && (e.target.tagName === 'INPUT' || e.target.tagName === 'TEXTAREA')) return;
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
       e.preventDefault();
-      recompute();
+      recompute(false, true);
       return;
     }
     if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === 'u') {
